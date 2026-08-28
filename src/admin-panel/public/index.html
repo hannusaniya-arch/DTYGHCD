@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Coin Sale — Admin Panel</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root { --bg:#0f1420; --panel:#161d2e; --accent:#4f7cff; --text:#e7ebf5; --muted:#8b93a7; --danger:#e5484d; --ok:#3ecf8e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  #login-view { max-width:360px; margin:15vh auto; padding:2rem; background:var(--panel); border-radius:12px; }
+  #login-view h1 { font-size:1.2rem; margin-top:0; }
+  input, select, button, textarea { font: inherit; }
+  input, select, textarea { width:100%; padding:.6rem; margin:.3rem 0 .8rem; border-radius:6px; border:1px solid #2a3350; background:#0d1220; color:var(--text); }
+  button { cursor:pointer; padding:.6rem 1rem; border-radius:6px; border:none; background:var(--accent); color:#fff; font-weight:600; }
+  button.secondary { background:#2a3350; }
+  button.danger { background:var(--danger); }
+  #app { display:none; }
+  header { display:flex; justify-content:space-between; align-items:center; padding:1rem 1.5rem; background:var(--panel); position:sticky; top:0; }
+  nav { display:flex; gap:.5rem; padding:0 1.5rem; background:var(--panel); }
+  nav button { background:transparent; color:var(--muted); border-radius:0; border-bottom:2px solid transparent; padding:.75rem 1rem; }
+  nav button.active { color:var(--text); border-bottom-color:var(--accent); }
+  main { padding:1.5rem; max-width:1100px; margin:0 auto; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:1rem; margin-bottom:1.5rem; }
+  .card { background:var(--panel); padding:1rem; border-radius:10px; }
+  .card .label { color:var(--muted); font-size:.8rem; }
+  .card .value { font-size:1.5rem; font-weight:700; margin-top:.25rem; }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border-radius:10px; overflow:hidden; }
+  th, td { text-align:left; padding:.6rem .8rem; border-bottom:1px solid #232c47; font-size:.9rem; }
+  th { color:var(--muted); font-weight:600; }
+  .status { padding:.15rem .5rem; border-radius:100px; font-size:.75rem; font-weight:600; }
+  .status.ok { background:rgba(62,207,142,.15); color:var(--ok); }
+  .status.pending { background:rgba(79,124,255,.15); color:var(--accent); }
+  .status.bad { background:rgba(229,72,77,.15); color:var(--danger); }
+  .panel-section { background:var(--panel); border-radius:10px; padding:1.25rem; margin-bottom:1rem; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:1rem; }
+  .error { color:var(--danger); font-size:.85rem; margin-top:-.5rem; margin-bottom:.5rem; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+
+<div id="login-view">
+  <h1>🔐 Admin Login</h1>
+  <input id="login-email" placeholder="Email" autocomplete="username" />
+  <input id="login-password" type="password" placeholder="Password" autocomplete="current-password" />
+  <input id="login-totp" placeholder="2FA code (if enabled)" />
+  <div class="error" id="login-error"></div>
+  <button onclick="login()">Log in</button>
+  <p class="muted" style="font-size:.8rem">API: <span id="api-base-display"></span></p>
+</div>
+
+<div id="app">
+  <header>
+    <strong>🪙 Coin Sale Admin</strong>
+    <button class="secondary" onclick="logout()">Log out</button>
+  </header>
+  <nav>
+    <button data-tab="dashboard" class="active" onclick="showTab('dashboard')">Dashboard</button>
+    <button data-tab="orders" onclick="showTab('orders')">Orders</button>
+    <button data-tab="packages" onclick="showTab('packages')">Packages</button>
+    <button data-tab="coupons" onclick="showTab('coupons')">Coupons</button>
+    <button data-tab="settings" onclick="showTab('settings')">Settings</button>
+  </nav>
+  <main>
+    <section id="tab-dashboard"></section>
+    <section id="tab-orders" style="display:none"></section>
+    <section id="tab-packages" style="display:none"></section>
+    <section id="tab-coupons" style="display:none"></section>
+    <section id="tab-settings" style="display:none"></section>
+  </main>
+</div>
+
+<script>
+// API_BASE is injected server-side (from ADMIN_API_BASE_URL, or "" for
+// same-origin when served by the combined single-process server — see
+// src/server.ts). An injected empty string is a deliberate "same origin"
+// value, not "nothing was injected", so we check whether substitution
+// happened at all rather than truthiness of the result.
+const RAW_API_BASE = "%%API_BASE%%";
+const WAS_INJECTED = !RAW_API_BASE.startsWith('%%');
+const API_BASE = WAS_INJECTED ? RAW_API_BASE : (window.localStorage.getItem('api_base') || 'http://localhost:4000');
+document.getElementById('api-base-display').textContent = API_BASE || '(same origin)';
+
+let token = window.localStorage.getItem('admin_token');
+
+async function api(path, opts = {}) {
+  const res = await fetch(API_BASE + path, {
+    ...opts,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(opts.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error ? JSON.stringify(body.error) : res.statusText);
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}
+
+async function login() {
+  const email = document.getElementById('login-email').value;
+  const password = document.getElementById('login-password').value;
+  const totpToken = document.getElementById('login-totp').value || undefined;
+  const errEl = document.getElementById('login-error');
+  errEl.textContent = '';
+  try {
+    const data = await api('/auth/login', { method: 'POST', body: JSON.stringify({ email, password, totpToken }) });
+    token = data.token;
+    window.localStorage.setItem('admin_token', token);
+    document.getElementById('login-view').style.display = 'none';
+    document.getElementById('app').style.display = 'block';
+    showTab('dashboard');
+  } catch (e) {
+    errEl.textContent = e.message.includes('TOTP_REQUIRED') ? 'Enter your 2FA code.' : 'Login failed: ' + e.message;
+  }
+}
+
+function logout() {
+  window.localStorage.removeItem('admin_token');
+  token = null;
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('login-view').style.display = 'block';
+}
+
+if (token) {
+  document.getElementById('login-view').style.display = 'none';
+  document.getElementById('app').style.display = 'block';
+  showTab('dashboard');
+}
+
+function showTab(name) {
+  document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('main section').forEach((s) => (s.style.display = 'none'));
+  document.getElementById('tab-' + name).style.display = 'block';
+  ({ dashboard: renderDashboard, orders: renderOrders, packages: renderPackages, coupons: renderCoupons, settings: renderSettings }[name])();
+}
+
+async function renderDashboard() {
+  const el = document.getElementById('tab-dashboard');
+  el.innerHTML = 'Loading…';
+  try {
+    const d = await api('/analytics/dashboard');
+    el.innerHTML = `
+      <div class="cards">
+        ${card('Total Users', d.totalUsers)}
+        ${card('Total Orders', d.totalOrders)}
+        ${card('Completed', d.completedOrders)}
+        ${card('Pending', d.pendingOrders)}
+        ${card('Failed / Review', d.failedOrders)}
+        ${card('USDT Volume', d.usdtVolume)}
+        ${card('Coins Distributed', d.coinsDistributed)}
+        ${card("Today's Sales", d.todaysSales)}
+        ${card('Weekly Sales', d.weeklySales)}
+        ${card('Monthly Sales', d.monthlySales)}
+      </div>
+      <div class="panel-section">
+        <h3>Volume by network</h3>
+        <p>🟡 BEP20: ${d.volumeByNetwork.BEP20} &nbsp; 🔴 TRC20: ${d.volumeByNetwork.TRC20} &nbsp; 🔵 ERC20: ${d.volumeByNetwork.ERC20}</p>
+      </div>
+      <div class="panel-section">
+        <h3>Referral program</h3>
+        <p>${d.referralStats.totalRewardsGranted} rewards granted, ${d.referralStats.totalRewardsCoin} COIN total</p>
+      </div>
+    `;
+  } catch (e) {
+    el.innerHTML = '<p class="error">' + e.message + '</p>';
+  }
+}
+function card(label, value) {
+  return `<div class="card"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+}
+
+async function renderOrders() {
+  const el = document.getElementById('tab-orders');
+  el.innerHTML = 'Loading…';
+  const data = await api('/orders?pageSize=25');
+  el.innerHTML = `
+    <table>
+      <thead><tr><th>Order</th><th>User</th><th>Network</th><th>USDT</th><th>COIN</th><th>Status</th><th></th></tr></thead>
+      <tbody>
+        ${data.orders.map((o) => `
+          <tr>
+            <td>${o.orderNumber}</td>
+            <td>${o.user?.username || o.user?.telegramId}</td>
+            <td>${o.network}</td>
+            <td>${o.expectedUsdtAmount}</td>
+            <td>${o.expectedCoinAmount}</td>
+            <td><span class="status ${statusClass(o.status)}">${o.status}</span></td>
+            <td>${['MANUAL_REVIEW','PAYMENT_UNDERPAID','PAYMENT_OVERPAID'].includes(o.status)
+                ? `<button onclick="resolveOrder('${o.orderNumber}')">Resolve</button>` : ''}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>
+  `;
+}
+function statusClass(s) {
+  if (s === 'COMPLETED') return 'ok';
+  if (['MANUAL_REVIEW','DISTRIBUTION_FAILED','PAYMENT_EXPIRED','WRONG_NETWORK','WRONG_TOKEN'].includes(s)) return 'bad';
+  return 'pending';
+}
+async function resolveOrder(orderNumber) {
+  const action = prompt('Action: CREDIT_AS_PAID, REFUND_MARK_CANCELLED, FORCE_DISTRIBUTION, or REJECT');
+  if (!action) return;
+  try {
+    await api(`/orders/${orderNumber}/resolve`, { method: 'POST', body: JSON.stringify({ action }) });
+    renderOrders();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function renderPackages() {
+  const el = document.getElementById('tab-packages');
+  el.innerHTML = 'Loading…';
+  const packages = await api('/packages');
+  el.innerHTML = `
+    <div class="panel-section">
+      <h3>Create package</h3>
+      <div class="grid2">
+        <input id="pkg-name" placeholder="Name (e.g. Starter)" />
+        <input id="pkg-price" type="number" step="any" placeholder="Price USDT" />
+        <input id="pkg-coin" type="number" step="any" placeholder="Coin amount" />
+        <input id="pkg-bonus" type="number" step="any" placeholder="Bonus coins" value="0" />
+      </div>
+      <label><input type="checkbox" id="pkg-starter" style="width:auto" /> Starter package</label>
+      <button onclick="createPackage()">Create</button>
+    </div>
+    <table>
+      <thead><tr><th>Name</th><th>Price</th><th>Coins</th><th>Bonus</th><th>Starter</th><th>Active</th></tr></thead>
+      <tbody>
+        ${packages.map((p) => `<tr><td>${p.emoji||''} ${p.name}</td><td>${p.priceUsdt}</td><td>${p.coinAmount}</td><td>${p.bonusCoinAmount}</td><td>${p.isStarter?'✅':''}</td><td>${p.isActive?'✅':'❌'}</td></tr>`).join('')}
+      </tbody>
+    </table>
+  `;
+}
+async function createPackage() {
+  const body = {
+    name: document.getElementById('pkg-name').value,
+    priceUsdt: Number(document.getElementById('pkg-price').value),
+    coinAmount: Number(document.getElementById('pkg-coin').value),
+    bonusCoinAmount: Number(document.getElementById('pkg-bonus').value || 0),
+    isStarter: document.getElementById('pkg-starter').checked,
+    allowedNetworks: ['BEP20', 'TRC20', 'ERC20'],
+  };
+  try {
+    await api('/packages', { method: 'POST', body: JSON.stringify(body) });
+    renderPackages();
+  } catch (e) { alert(e.message); }
+}
+
+async function renderCoupons() {
+  const el = document.getElementById('tab-coupons');
+  el.innerHTML = 'Loading…';
+  const coupons = await api('/promotions/coupons');
+  el.innerHTML = `
+    <div class="panel-section">
+      <h3>Create coupon</h3>
+      <div class="grid2">
+        <input id="cp-code" placeholder="Code (blank = auto-generate)" />
+        <input id="cp-discount" type="number" step="any" placeholder="Discount %" />
+        <input id="cp-bonus" type="number" step="any" placeholder="Bonus coins" value="0" />
+        <input id="cp-maxuses" type="number" placeholder="Max total uses" />
+      </div>
+      <button onclick="createCoupon()">Create</button>
+    </div>
+    <table>
+      <thead><tr><th>Code</th><th>Discount</th><th>Bonus</th><th>Active</th></tr></thead>
+      <tbody>${coupons.map((c) => `<tr><td>${c.code}</td><td>${c.discountPercent||0}%</td><td>${c.bonusCoinAmount}</td><td>${c.isActive?'✅':'❌'}</td></tr>`).join('')}</tbody>
+    </table>
+  `;
+}
+async function createCoupon() {
+  const body = {
+    code: document.getElementById('cp-code').value || undefined,
+    discountPercent: Number(document.getElementById('cp-discount').value) || undefined,
+    bonusCoinAmount: Number(document.getElementById('cp-bonus').value || 0),
+    maxUsageTotal: Number(document.getElementById('cp-maxuses').value) || undefined,
+  };
+  try {
+    await api('/promotions/coupons', { method: 'POST', body: JSON.stringify(body) });
+    renderCoupons();
+  } catch (e) { alert(e.message); }
+}
+
+async function renderSettings() {
+  const el = document.getElementById('tab-settings');
+  el.innerHTML = 'Loading…';
+  const [coin, addresses] = await Promise.all([api('/settings/coin'), api('/settings/payment-addresses')]);
+  el.innerHTML = `
+    <div class="panel-section">
+      <h3>Coin settings</h3>
+      <div class="grid2">
+        <input id="s-name" value="${coin?.coinName||''}" placeholder="Coin name" />
+        <input id="s-symbol" value="${coin?.coinSymbol||''}" placeholder="Symbol" />
+        <input id="s-rate" type="number" step="any" value="${coin?.defaultRatePerUsdt||''}" placeholder="Rate (COIN per USDT)" />
+        <input id="s-min" type="number" step="any" value="${coin?.minPurchaseUsdt||''}" placeholder="Min purchase" />
+        <input id="s-max" type="number" step="any" value="${coin?.maxPurchaseUsdt||''}" placeholder="Max purchase" />
+        <input id="s-decimals" type="number" value="${coin?.decimals??18}" placeholder="Decimals" />
+      </div>
+      <button onclick="saveCoinSettings()">Save</button>
+      <p class="muted">Rate changes only apply to new orders — existing orders keep their original rate.</p>
+    </div>
+    <div class="panel-section">
+      <h3>Payment addresses</h3>
+      ${['BEP20','TRC20','ERC20'].map((n) => {
+        const a = addresses.find((x) => x.network === n);
+        return `<div><label>${n}</label><input id="addr-${n}" value="${a?.address||''}" placeholder="${n} payment address" /></div>`;
+      }).join('')}
+      <button onclick="saveAddresses()">Save addresses</button>
+    </div>
+  `;
+}
+async function saveCoinSettings() {
+  const body = {
+    coinName: document.getElementById('s-name').value,
+    coinSymbol: document.getElementById('s-symbol').value,
+    decimals: Number(document.getElementById('s-decimals').value),
+    defaultRatePerUsdt: Number(document.getElementById('s-rate').value),
+    minPurchaseUsdt: Number(document.getElementById('s-min').value),
+    maxPurchaseUsdt: Number(document.getElementById('s-max').value),
+  };
+  try { await api('/settings/coin', { method: 'PUT', body: JSON.stringify(body) }); alert('Saved'); }
+  catch (e) { alert(e.message); }
+}
+async function saveAddresses() {
+  try {
+    for (const n of ['BEP20','TRC20','ERC20']) {
+      const address = document.getElementById(`addr-${n}`).value;
+      if (!address) continue;
+      await api(`/settings/payment-addresses/${n}`, { method: 'PUT', body: JSON.stringify({ address, isActive: true }) });
+    }
+    alert('Saved');
+  } catch (e) { alert(e.message); }
+}
+</script>
+</body>
+</html>

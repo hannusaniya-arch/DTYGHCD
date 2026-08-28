@@ -1,0 +1,449 @@
+// ==========================================================================
+// Coin Sale Bot — Database Schema
+// PostgreSQL via Prisma
+// ==========================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// --------------------------------------------------------------------------
+// Enums
+// --------------------------------------------------------------------------
+
+enum NetworkType {
+  BEP20
+  TRC20
+  ERC20
+}
+
+enum OrderStatus {
+  CREATED
+  PAYMENT_PENDING
+  PAYMENT_DETECTED
+  CONFIRMING
+  PAYMENT_CONFIRMED
+  TOKEN_DISTRIBUTION_PENDING
+  TOKEN_DISTRIBUTED
+  COMPLETED
+  PAYMENT_EXPIRED
+  PAYMENT_UNDERPAID
+  PAYMENT_OVERPAID
+  WRONG_NETWORK
+  WRONG_TOKEN
+  DISTRIBUTION_FAILED
+  MANUAL_REVIEW
+  CANCELLED
+}
+
+enum PaymentProvider {
+  ZENOBANK   // hosted checkout via Zeno Bank (recommended default)
+  SELF_HOSTED // our own on-chain address monitoring (see workers/evmMonitor.ts, tronMonitor.ts)
+}
+
+enum AdminRole {
+  SUPER_ADMIN
+  ADMIN
+  SUPPORT
+  VIEWER
+}
+
+enum NotificationType {
+  PAYMENT_DETECTED
+  PAYMENT_CONFIRMED
+  TOKEN_DELIVERED
+  ORDER_EXPIRED
+  ORDER_FAILED
+  MANUAL_REVIEW
+  GENERIC
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+// --------------------------------------------------------------------------
+// Users & Wallets
+// --------------------------------------------------------------------------
+
+model User {
+  id                BigInt   @id @default(autoincrement())
+  telegramId        BigInt   @unique
+  username          String?
+  firstName         String?
+  lastName          String?
+  languageCode      String?
+  referralCode      String   @unique
+  referredById      BigInt?
+  referredBy        User?    @relation("Referrals", fields: [referredById], references: [id])
+  referrals         User[]   @relation("Referrals")
+  isBanned          Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  wallets           Wallet[]
+  orders            Order[]
+  balances          Balance[]
+  referralRewardsEarned  ReferralReward[] @relation("RewardEarner")
+  referralRewardsFrom    ReferralReward[] @relation("RewardSource")
+  couponUsages      CouponUsage[]
+  notifications     Notification[]
+  supportTickets    SupportTicket[]
+
+  @@index([telegramId])
+  @@index([referralCode])
+}
+
+model Wallet {
+  id            BigInt      @id @default(autoincrement())
+  userId        BigInt
+  user          User        @relation(fields: [userId], references: [id])
+  network       NetworkType
+  address       String
+  isVerified    Boolean     @default(true) // address-format validated at entry time
+  isPrimary     Boolean     @default(true)
+  createdAt     DateTime    @default(now())
+
+  orders        Order[]
+
+  @@unique([userId, network])
+  @@index([address])
+}
+
+// --------------------------------------------------------------------------
+// Coin & Network Configuration (admin-editable, no code changes required)
+// --------------------------------------------------------------------------
+
+model CoinSettings {
+  id                  Int      @id @default(1)
+  coinName            String
+  coinSymbol          String
+  logoUrl             String?
+  decimals            Int      @default(18)
+  defaultRatePerUsdt  Decimal  @db.Decimal(36, 18) // e.g. 10 COIN per 1 USDT
+  minPurchaseUsdt     Decimal  @db.Decimal(36, 18) @default(1)
+  maxPurchaseUsdt     Decimal  @db.Decimal(36, 18) @default(100000)
+  updatedAt           DateTime @updatedAt
+}
+
+model Network {
+  id                NetworkType @id
+  displayName       String
+  isEnabled         Boolean     @default(true)
+  usdtContractAddress String    // official USDT contract for this network
+  requiredConfirmations Int     @default(12)
+  rpcUrl            String?     // EVM RPC endpoint (BEP20/ERC20) or Tron full node
+  explorerTxUrlTemplate String  // e.g. https://bscscan.com/tx/{tx}
+  chainId           Int?        // for EVM networks
+}
+
+model PaymentAddress {
+  id            Int         @id @default(autoincrement())
+  network       NetworkType @unique
+  address       String
+  isActive      Boolean     @default(true)
+  updatedAt     DateTime    @updatedAt
+}
+
+// Token distribution wallet configuration. Private keys are NEVER stored
+// here — only a reference to an external secret / KMS key id.
+model TokenDistributionConfig {
+  id                 Int         @id @default(autoincrement())
+  network            NetworkType @unique
+  tokenContractAddress String
+  distributionWalletAddress String
+  kmsKeyReference    String      // reference/ARN/id into a secrets manager or HSM/KMS — never a raw key
+  gasReserveMinimum  Decimal     @db.Decimal(36, 18) @default(0)
+  isEnabled          Boolean     @default(true)
+}
+
+// --------------------------------------------------------------------------
+// Packages / Combo offers
+// --------------------------------------------------------------------------
+
+model Package {
+  id              Int       @id @default(autoincrement())
+  name            String
+  emoji           String?
+  description     String?
+  priceUsdt       Decimal   @db.Decimal(36, 18)
+  coinAmount      Decimal   @db.Decimal(36, 18)
+  bonusCoinAmount Decimal   @db.Decimal(36, 18) @default(0)
+  isStarter       Boolean   @default(false)
+  minPurchaseUsdt Decimal?  @db.Decimal(36, 18)
+  maxPurchaseUsdt Decimal?  @db.Decimal(36, 18)
+  allowedNetworks NetworkType[]
+  isActive        Boolean   @default(true)
+  startsAt        DateTime?
+  endsAt          DateTime?
+  sortOrder       Int       @default(0)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  orders          Order[]
+}
+
+model ComboOffer {
+  id              Int       @id @default(autoincrement())
+  name            String
+  priceUsdt       Decimal   @db.Decimal(36, 18)
+  coinAmount      Decimal   @db.Decimal(36, 18)
+  bonusCoinAmount Decimal   @db.Decimal(36, 18) @default(0)
+  allowedNetworks NetworkType[]
+  isActive        Boolean   @default(true)
+  startsAt        DateTime?
+  endsAt          DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  orders          Order[]
+}
+
+// --------------------------------------------------------------------------
+// Orders / Payments / Blockchain Transactions / Distributions
+// --------------------------------------------------------------------------
+
+model Order {
+  id                  BigInt       @id @default(autoincrement())
+  orderNumber         String       @unique // e.g. ORD-XXXXXX
+  userId              BigInt
+  user                User         @relation(fields: [userId], references: [id])
+
+  packageId           Int?
+  package             Package?     @relation(fields: [packageId], references: [id])
+  comboOfferId        Int?
+  comboOffer          ComboOffer?  @relation(fields: [comboOfferId], references: [id])
+
+  network             NetworkType
+  expectedUsdtAmount  Decimal      @db.Decimal(36, 18)
+  expectedCoinAmount  Decimal      @db.Decimal(36, 18) // includes bonus, locked at order creation
+  rateSnapshot        Decimal      @db.Decimal(36, 18) // COIN per USDT at time of order
+
+  couponId            Int?
+  coupon              Coupon?      @relation(fields: [couponId], references: [id])
+
+  destinationWalletId BigInt
+  destinationWallet   Wallet       @relation(fields: [destinationWalletId], references: [id])
+
+  status              OrderStatus  @default(CREATED)
+  // Self-hosted on-chain flow (unused when paymentProvider = ZENOBANK).
+  paymentAddress      String?
+  // Zeno Bank hosted-checkout flow — set when the order is paid via Zeno
+  // instead of our own address-matching + monitoring pipeline.
+  paymentProvider     PaymentProvider @default(ZENOBANK)
+  zenoCheckoutId      String?      @unique
+  zenoCheckoutUrl     String?
+  zenoPaidAmount      Decimal?     @db.Decimal(36, 18)
+  expiresAt           DateTime
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  payment             Payment?
+  tokenDistribution   TokenDistribution?
+  referralReward      ReferralReward?
+
+  @@index([status])
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Payment {
+  id                BigInt      @id @default(autoincrement())
+  orderId           BigInt      @unique
+  order             Order       @relation(fields: [orderId], references: [id])
+  network            NetworkType
+  txHash             String
+  fromAddress        String
+  toAddress          String
+  tokenContract      String
+  amount             Decimal     @db.Decimal(36, 18)
+  confirmations      Int         @default(0)
+  detectedAt         DateTime    @default(now())
+  confirmedAt        DateTime?
+
+  @@unique([network, txHash])
+}
+
+// Raw ledger of every blockchain transaction ever seen by the monitors,
+// used for idempotency / duplicate protection independent of order matching.
+model BlockchainTransaction {
+  id             BigInt      @id @default(autoincrement())
+  network        NetworkType
+  txHash         String
+  fromAddress    String
+  toAddress      String
+  tokenContract  String
+  amount         Decimal     @db.Decimal(36, 18)
+  blockNumber    BigInt
+  confirmations  Int         @default(0)
+  matchedOrderId BigInt?
+  processedAt    DateTime    @default(now())
+
+  @@unique([network, txHash])
+  @@index([toAddress])
+}
+
+model TokenDistribution {
+  id            BigInt      @id @default(autoincrement())
+  orderId       BigInt      @unique
+  order         Order       @relation(fields: [orderId], references: [id])
+  network       NetworkType
+  txHash        String?
+  fromAddress   String
+  toAddress     String
+  amount        Decimal     @db.Decimal(36, 18)
+  status        OrderStatus @default(TOKEN_DISTRIBUTION_PENDING)
+  attempts      Int         @default(0)
+  lastError     String?
+  createdAt     DateTime    @default(now())
+  completedAt   DateTime?
+
+  @@unique([network, txHash])
+}
+
+model Balance {
+  id            BigInt   @id @default(autoincrement())
+  userId        BigInt
+  user          User     @relation(fields: [userId], references: [id])
+  totalCoin     Decimal  @db.Decimal(36, 18) @default(0)
+  totalUsdtPaid Decimal  @db.Decimal(36, 18) @default(0)
+  updatedAt     DateTime @updatedAt
+
+  @@unique([userId])
+}
+
+// --------------------------------------------------------------------------
+// Referrals
+// --------------------------------------------------------------------------
+
+model ReferralSettings {
+  id                    Int     @id @default(1)
+  isEnabled             Boolean @default(true)
+  percentageReward      Decimal @db.Decimal(5, 2) @default(5) // percent of USDT paid
+  fixedReward           Decimal @db.Decimal(36, 18) @default(0)
+  minQualifyingUsdt     Decimal @db.Decimal(36, 18) @default(1)
+  maxRewardUsdt         Decimal @db.Decimal(36, 18) @default(1000)
+}
+
+model ReferralReward {
+  id            BigInt   @id @default(autoincrement())
+  orderId       BigInt   @unique
+  order         Order    @relation(fields: [orderId], references: [id])
+  earnerId      BigInt
+  earner        User     @relation("RewardEarner", fields: [earnerId], references: [id])
+  sourceUserId  BigInt
+  sourceUser    User     @relation("RewardSource", fields: [sourceUserId], references: [id])
+  rewardCoin    Decimal  @db.Decimal(36, 18)
+  createdAt     DateTime @default(now())
+}
+
+// --------------------------------------------------------------------------
+// Coupons
+// --------------------------------------------------------------------------
+
+model Coupon {
+  id                Int      @id @default(autoincrement())
+  code              String   @unique
+  discountPercent   Decimal? @db.Decimal(5, 2)
+  bonusCoinAmount   Decimal  @db.Decimal(36, 18) @default(0)
+  minPurchaseUsdt   Decimal? @db.Decimal(36, 18)
+  maxUsageTotal     Int?
+  maxUsagePerUser   Int?     @default(1)
+  isActive          Boolean  @default(true)
+  expiresAt         DateTime?
+  createdAt         DateTime @default(now())
+
+  usages            CouponUsage[]
+  orders            Order[]
+}
+
+model CouponUsage {
+  id        BigInt   @id @default(autoincrement())
+  couponId  Int
+  coupon    Coupon   @relation(fields: [couponId], references: [id])
+  userId    BigInt
+  user      User     @relation(fields: [userId], references: [id])
+  usedAt    DateTime @default(now())
+
+  @@index([couponId, userId])
+}
+
+// --------------------------------------------------------------------------
+// Notifications / Support
+// --------------------------------------------------------------------------
+
+model Notification {
+  id        BigInt            @id @default(autoincrement())
+  userId    BigInt
+  user      User              @relation(fields: [userId], references: [id])
+  type      NotificationType
+  message   String
+  sentAt    DateTime          @default(now())
+  wasRead   Boolean           @default(false)
+}
+
+model SupportTicket {
+  id        BigInt               @id @default(autoincrement())
+  userId    BigInt
+  user      User                 @relation(fields: [userId], references: [id])
+  subject   String
+  message   String
+  status    SupportTicketStatus  @default(OPEN)
+  createdAt DateTime             @default(now())
+  updatedAt DateTime             @updatedAt
+}
+
+// --------------------------------------------------------------------------
+// Admin / Security / Audit
+// --------------------------------------------------------------------------
+
+model AdminUser {
+  id              Int       @id @default(autoincrement())
+  email           String    @unique
+  passwordHash    String
+  role            AdminRole @default(ADMIN)
+  totpSecret      String?   // 2FA secret, encrypted at rest by app layer
+  isTotpEnabled   Boolean   @default(false)
+  isActive        Boolean   @default(true)
+  lastLoginAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  logs            AdminLog[]
+}
+
+model AdminLog {
+  id          BigInt    @id @default(autoincrement())
+  adminId     Int
+  admin       AdminUser @relation(fields: [adminId], references: [id])
+  action      String
+  entityType  String?
+  entityId    String?
+  metadata    Json?
+  ipAddress   String?
+  createdAt   DateTime  @default(now())
+
+  @@index([adminId])
+  @@index([action])
+}
+
+// Zeno Bank delivers webhooks at-least-once. We record each svix-id we've
+// already processed so retried/duplicate deliveries are safely ignored.
+model WebhookEvent {
+  svixId      String   @id
+  eventType   String
+  processedAt DateTime @default(now())
+}
+
+model SystemSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
